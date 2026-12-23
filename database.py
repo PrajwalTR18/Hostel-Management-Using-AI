@@ -201,9 +201,38 @@ def init_database(force_reseed=False):
     count_stu = cursor.fetchone()[0]
     if count_stu < 20 or force_reseed:
         seed_data(conn)
+    else:
+        sync_room_occupancies(conn)
 
     conn.close()
     ensure_student_users()
+
+
+def sync_room_occupancies(conn=None):
+    """
+    Synchronizes room occupied_beds and status with the ground-truth student allocations.
+    Preserves 'MAINTENANCE' status for rooms under repair.
+    """
+    close_after = False
+    if conn is None:
+        conn = get_connection()
+        close_after = True
+    cursor = conn.cursor()
+    cursor.execute("""
+    UPDATE rooms
+    SET occupied_beds = (
+        SELECT COUNT(*) FROM students WHERE students.room_id = rooms.id
+    ),
+    status = CASE
+        WHEN status = 'MAINTENANCE' THEN 'MAINTENANCE'
+        WHEN (SELECT COUNT(*) FROM students WHERE students.room_id = rooms.id) >= capacity THEN 'FULL'
+        WHEN (SELECT COUNT(*) FROM students WHERE students.room_id = rooms.id) = 0 THEN 'AVAILABLE'
+        ELSE 'PARTIALLY_OCCUPIED'
+    END
+    """)
+    conn.commit()
+    if close_after:
+        conn.close()
 
 
 def seed_data(conn):
@@ -332,13 +361,13 @@ def seed_data(conn):
         
         # Additional Residents
         ("STU-1013", "Siddharth Verma", "siddharth.v@campus.edu", "+91 91234 56793", "Male", "Data Science", 2, 4, "Night Owl", "Silent / Intensive", "High", "Non-Veg", "PAID", "Mahesh Verma", "+91 98111 22243"),
-        ("STU-1014", "Aditya Joshi", "aditya.j@campus.edu", "+91 91234 56794", "Male", "Mechanical Eng", 2, 4, "Night Owl", "Group / Music", "Moderate", "Veg", "PAID", "Prakash Joshi", "+91 98111 22244"),
+        ("STU-1014", "Aditya Joshi", "aditya.j@campus.edu", "+91 91234 56794", "Male", "Mechanical Eng", 2, 4, "Night Owl", "Group / Music", "Moderate", "Veg", "PARTIAL", "Prakash Joshi", "+91 98111 22244"),
         ("STU-1015", "Ishaan Malhotra", "ishaan.m@campus.edu", "+91 91234 56795", "Male", "Aerospace Eng", 3, 4, "Flexible", "Moderate", "High", "Non-Veg", "PAID", "Sunil Malhotra", "+91 98111 22245"),
         ("STU-1016", "Rhea Singhania", "rhea.s@campus.edu", "+91 91234 56796", "Female", "Cyber Security", 3, 20, "Night Owl", "Silent / Intensive", "Very High", "Veg", "PAID", "Vijay Singhania", "+91 98111 22246"),
         ("STU-1017", "Divya Menon", "divya.m@campus.edu", "+91 91234 56797", "Female", "Electronics & Comm", 2, 21, "Early Bird", "Moderate", "High", "Veg", "PAID", "Kishore Menon", "+91 98111 22247"),
         ("STU-1018", "Nikhil Chawla", "nikhil.c@campus.edu", "+91 91234 56798", "Male", "Robotics & Automation", 4, 7, "Night Owl", "Silent / Intensive", "High", "Non-Veg", "PAID", "Anil Chawla", "+91 98111 22248"),
         ("STU-1019", "Varun Teja", "varun.t@campus.edu", "+91 91234 56799", "Male", "Artificial Intelligence", 3, 7, "Night Owl", "Silent / Intensive", "Very High", "Non-Veg", "PAID", "Raghavendra Teja", "+91 98111 22249"),
-        ("STU-1020", "Priyanka Reddy", "priyanka.r@campus.edu", "+91 91234 56800", "Female", "Biotechnology", 3, 23, "Early Bird", "Silent / Intensive", "High", "Veg", "PAID", "Mallikarjun Reddy", "+91 98111 22250"),
+        ("STU-1020", "Priyanka Reddy", "priyanka.r@campus.edu", "+91 91234 56800", "Female", "Biotechnology", 3, 23, "Early Bird", "Silent / Intensive", "High", "Veg", "PARTIAL", "Mallikarjun Reddy", "+91 98111 22250"),
         ("STU-1021", "Shruti Bhattacharya", "shruti.b@campus.edu", "+91 91234 56801", "Female", "Data Science", 2, 23, "Early Bird", "Silent / Intensive", "Very High", "Veg", "PAID", "Somnath Bhattacharya", "+91 98111 22251"),
         ("STU-1022", "Karan Singhal", "karan.s@campus.edu", "+91 91234 56802", "Male", "Computer Science", 1, 5, "Flexible", "Moderate", "High", "Veg", "PAID", "Deepak Singhal", "+91 98111 22252"),
         ("STU-1023", "Abhinav Saxena", "abhinav.s@campus.edu", "+91 91234 56803", "Male", "Information Science", 1, 5, "Flexible", "Moderate", "High", "Non-Veg", "PARTIAL", "Sanjay Saxena", "+91 98111 22253"),
@@ -376,6 +405,9 @@ def seed_data(conn):
     INSERT INTO students (student_id_code, name, email, phone, gender, department, year, room_id, sleep_habit, study_habit, cleanliness, dietary_pref, fee_status, parent_name, parent_phone)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, students_data)
+
+    # 100% Mathematically accurate room occupancy and status derivation
+    sync_room_occupancies(conn)
 
     # ==============================================================================
     # 4. USERS (Admin, Wardens, Security, and all 50 Students)
@@ -463,10 +495,27 @@ def seed_data(conn):
         (11, "Kavya Murthy", "Unallocated", "Administration", "Room allocation confirmation pending", "Applied for single room in Gargi Bhavan 2 weeks ago, still awaiting room key.", "MEDIUM", "NEUTRAL", "OPEN", "Administration", "Process room allocation workflow in ERP", (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M"), None, "Chief Warden Office"),
         (12, "Aryan Gupta", "Unallocated", "Administration", "Hostel ID Smartcard issuance delayed", "Biometric enrollment completed but physical RFID smartcard not issued.", "LOW", "NEUTRAL", "IN_PROGRESS", "IT Services", "Print RFID card and encode turnstile permissions", (now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M"), None, "Suresh (IT Admin)")
     ]
+
+    # Map student to accurate room number from database
+    cursor.execute("""
+    SELECT s.id, COALESCE(r.room_number, 'Unallocated') as real_room_no
+    FROM students s
+    LEFT JOIN rooms r ON s.room_id = r.id
+    """)
+    stu_room_map = {row["id"]: row["real_room_no"] for row in cursor.fetchall()}
+
+    dynamic_complaints = []
+    for c in complaints_data:
+        s_id = c[0]
+        actual_room = stu_room_map.get(s_id, c[2])
+        dynamic_complaints.append((
+            c[0], c[1], actual_room, c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13]
+        ))
+
     cursor.executemany("""
     INSERT INTO complaints (student_id, student_name, room_number, category, title, description, priority, sentiment, status, department, suggested_action, created_at, resolved_at, assigned_to)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, complaints_data)
+    """, dynamic_complaints)
 
     # ==============================================================================
     # 6. ATTENDANCE (7 Days History x 50 Students = 350 Detailed Biometric Records)
@@ -474,8 +523,12 @@ def seed_data(conn):
     today = date.today()
     att_data = []
     
-    # Query all students inserted
-    cursor.execute("SELECT id, name, room_id FROM students")
+    # Query all students inserted with real room numbers
+    cursor.execute("""
+    SELECT s.id, s.name, s.room_id, r.room_number 
+    FROM students s 
+    LEFT JOIN rooms r ON s.room_id = r.id
+    """)
     all_inserted_stus = [dict(r) for r in cursor.fetchall()]
 
     for d_offset in range(6, -1, -1):
@@ -483,7 +536,7 @@ def seed_data(conn):
         for s in all_inserted_stus:
             s_id = s["id"]
             s_name = s["name"]
-            r_str = f"Room {s['room_id']}" if s["room_id"] else "Pending"
+            r_str = s["room_number"] if s.get("room_number") else "Unallocated"
 
             # Deterministic pseudo randomness for consistent test state
             seed_val = (s_id * 37 + d_offset * 19) % 100
@@ -539,10 +592,19 @@ def seed_data(conn):
         (41, "Dr. Subhash Bose", "Room 33", "Invited Keynote Speaker at ACM Sigmod", (today + timedelta(days=2)).strftime("%Y-%m-%d"), (today + timedelta(days=5)).strftime("%Y-%m-%d"), "APPROVED", "Prof. Anand Nair", "GP-2026-9901", now_str),
         (49, "Raghuram Rajan", "Room 46", "Delivering invited guest lecture at IIM Ahmedabad", (today + timedelta(days=2)).strftime("%Y-%m-%d"), (today + timedelta(days=5)).strftime("%Y-%m-%d"), "APPROVED", "Prof. Sharmila Tagore", "GP-2026-8899", now_str)
     ]
+
+    dynamic_leaves = []
+    for lr in leaves_data:
+        s_id = lr[0]
+        actual_room = stu_room_map.get(s_id, lr[2])
+        dynamic_leaves.append((
+            lr[0], lr[1], actual_room, lr[3], lr[4], lr[5], lr[6], lr[7], lr[8], lr[9]
+        ))
+
     cursor.executemany("""
     INSERT INTO leave_requests (student_id, student_name, room_number, reason, from_date, to_date, status, approved_by, gate_pass_code, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, leaves_data)
+    """, dynamic_leaves)
 
     # ==============================================================================
     # 8. FEE RECORDS (All 50 Students Seeded with Detailed Real-World Ledgers)
@@ -596,6 +658,15 @@ def seed_data(conn):
     INSERT INTO fee_records (student_id, student_name, total_amount, amount_paid, amount_due, due_date, status, last_payment_date, transaction_ref)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, fee_records_data)
+
+    # Ensure students.fee_status is 100% synchronized with latest fee_records
+    cursor.execute("""
+    UPDATE students
+    SET fee_status = (
+        SELECT status FROM fee_records WHERE fee_records.student_id = students.id ORDER BY id DESC LIMIT 1
+    )
+    WHERE id IN (SELECT student_id FROM fee_records)
+    """)
 
     # ==============================================================================
     # 9. MESS MENU (Complete 28 Meals - 7 Days x 4 Meals)
@@ -671,7 +742,7 @@ def seed_data(conn):
     # 11. NOTICES (10 Official Campus Circulars)
     # ==============================================================================
     notices_data = [
-        ("Hostel Annual Fest 'SANSKRITI 2026' Registrations Open!", "All hostel residents are invited to participate in the upcoming cultural & sports tournament scheduled from Sept 5-8. Cash prizes and trophies up for grabs across 20+ events.", "Event", "NORMAL", "All Students", "Hostel Cultural Committee", (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M")),
+        (f"Hostel Annual Fest 'SANSKRITI {(today + timedelta(days=10)).year}' Registrations Open!", f"All hostel residents are invited to participate in the upcoming cultural & sports tournament scheduled from {(today + timedelta(days=10)).strftime('%b %d')} - {(today + timedelta(days=13)).strftime('%b %d, %Y')}. Cash prizes and trophies up for grabs across 20+ events.", "Event", "NORMAL", "All Students", "Hostel Cultural Committee", (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M")),
         ("Water Tank Cleaning & Maintenance Notice - Aryabhata Block", "Overhead water supply will be temporarily shut down tomorrow between 10:00 AM to 01:00 PM for deep disinfection and maintenance. Please store sufficient water.", "Maintenance", "HIGH", "Aryabhata Block Residents", "Chief Maintenance Warden", (now - timedelta(hours=8)).strftime("%Y-%m-%d %H:%M")),
         ("Mandatory Night Attendance Curfew Timing Reminder", "Strict 09:30 PM biometric night curfew applies to all blocks. Late entries without warden-approved gate pass will lead to disciplinary remarks and automated SMS to parents.", "Emergency", "URGENT", "All Students", "Chief Proctor & Warden Office", (now - timedelta(days=3)).strftime("%Y-%m-%d %H:%M")),
         ("Special Sunday Feast & Feedback Poll", "Vote on the Student Portal for next Sunday's special dessert choice (Shahi Tukda vs Hot Fudge Brownie with Ice Cream).", "Mess", "NORMAL", "All Students", "Mess Student Representative", (now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M")),

@@ -1230,7 +1230,7 @@ elif selected_menu == "🎯 AI Smart Room Allocation":
         st.subheader("1. Select Candidate Student")
         sel_student_label = st.selectbox("Choose Student", list(student_choices.keys()))
         selected_stu_id = student_choices[sel_student_label]
-        student_obj = db.fetch_one("SELECT * FROM students WHERE id = ?", (selected_stu_id,))
+        student_obj = db.fetch_one("SELECT s.*, r.room_number FROM students s LEFT JOIN rooms r ON s.room_id = r.id WHERE s.id = ?", (selected_stu_id,))
 
         recommendations = []
         for r in available_rooms:
@@ -1254,7 +1254,7 @@ elif selected_menu == "🎯 AI Smart Room Allocation":
                 <tr><td><strong>Study Style:</strong></td><td>📚 {student_obj['study_habit']}</td></tr>
                 <tr><td><strong>Cleanliness:</strong></td><td>✨ {student_obj['cleanliness']}</td></tr>
                 <tr><td><strong>Dietary:</strong></td><td>🥗 {student_obj['dietary_pref']}</td></tr>
-                <tr><td><strong>Current Room:</strong></td><td>{student_obj['room_id'] or '❌ Unallocated'}</td></tr>
+                <tr><td><strong>Current Room:</strong></td><td>{student_obj['room_number'] or '❌ Unallocated'}</td></tr>
             </table>
         </div>
         """, unsafe_allow_html=True)
@@ -1323,17 +1323,8 @@ elif selected_menu == "🎯 AI Smart Room Allocation":
 
                 if st.session_state["user_role"] in ["ADMIN", "WARDEN"]:
                     if st.button(f"⚡ Allocate {student_obj['name']} to Room {r['room_number']}", key=f"alloc_btn_{r['id']}"):
-                        if student_obj["room_id"]:
-                            db.execute_query("UPDATE rooms SET occupied_beds = MAX(0, occupied_beds - 1) WHERE id = ?", (student_obj["room_id"],))
-                            prev_r = db.fetch_one("SELECT * FROM rooms WHERE id = ?", (student_obj["room_id"],))
-                            if prev_r:
-                                new_st = "AVAILABLE" if prev_r["occupied_beds"] == 0 else "PARTIALLY_OCCUPIED"
-                                db.execute_query("UPDATE rooms SET status = ? WHERE id = ?", (new_st, student_obj["room_id"]))
-
-                        new_occ = r["occupied_beds"] + 1
-                        new_status = "FULL" if new_occ >= r["capacity"] else "PARTIALLY_OCCUPIED"
-                        db.execute_query("UPDATE rooms SET occupied_beds = ?, status = ? WHERE id = ?", (new_occ, new_status, r["id"]))
                         db.execute_query("UPDATE students SET room_id = ? WHERE id = ?", (r["id"], student_obj["id"]))
+                        db.sync_room_occupancies()
                         st.success(f"🎉 Successfully allocated {student_obj['name']} to Room {r['room_number']} with {comp['percentage']} compatibility!")
                         st.rerun()
         else:
@@ -1443,11 +1434,11 @@ elif selected_menu == "🛠️ AI Complaints & Triage":
         with st.form("complaint_submission_form"):
             c_col1, c_col2 = st.columns(2)
             with c_col1:
-                all_stus = db.fetch_all("SELECT * FROM students")
-                stu_names = {f"{s['name']} (Room {s['room_id'] or 'Unassigned'})": s for s in all_stus}
+                all_stus = db.fetch_all("SELECT s.*, r.room_number FROM students s LEFT JOIN rooms r ON s.room_id = r.id")
+                stu_names = {f"{s['name']} ({s['room_number'] or 'Unallocated'})": s for s in all_stus}
                 chosen_stu_key = st.selectbox("Reporting Resident", list(stu_names.keys()))
                 chosen_stu = stu_names[chosen_stu_key]
-                room_no = st.text_input("Room / Location", value=f"Room {chosen_stu['room_id']}" if chosen_stu['room_id'] else "Main Corridor")
+                room_no = st.text_input("Room / Location", value=chosen_stu.get('room_number') or "Main Corridor")
             
             with c_col2:
                 complaint_title = st.text_input("Issue Headline / Title", placeholder="e.g. Broken water tap in bathroom")
@@ -1613,8 +1604,8 @@ elif selected_menu == "✈️ Leave & Digital Gate Pass":
     with tab_apply:
         st.subheader("Submit Outstation / Night-Out Permission")
         with st.form("apply_leave_form"):
-            l_stus = db.fetch_all("SELECT * FROM students")
-            l_stu_dict = {f"{s['name']} ({s['student_id_code']})": s for s in l_stus}
+            l_stus = db.fetch_all("SELECT s.*, r.room_number FROM students s LEFT JOIN rooms r ON s.room_id = r.id")
+            l_stu_dict = {f"{s['name']} ({s['student_id_code']} - {s['room_number'] or 'Unallocated'})": s for s in l_stus}
             sel_l_stu_name = st.selectbox("Student Resident", list(l_stu_dict.keys()))
             cur_l_stu = l_stu_dict[sel_l_stu_name]
 
@@ -1629,10 +1620,11 @@ elif selected_menu == "✈️ Leave & Digital Gate Pass":
             apply_btn = st.form_submit_button("Submit Leave Request")
             if apply_btn:
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+                room_str = cur_l_stu.get("room_number") or "Unallocated"
                 db.execute_query("""
                 INSERT INTO leave_requests (student_id, student_name, room_number, reason, from_date, to_date, status, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?)
-                """, (cur_l_stu["id"], cur_l_stu["name"], f"Room {cur_l_stu['room_id'] or 'Unassigned'}", leave_reason, leave_from.strftime("%Y-%m-%d"), leave_to.strftime("%Y-%m-%d"), now_str))
+                """, (cur_l_stu["id"], cur_l_stu["name"], room_str, leave_reason, leave_from.strftime("%Y-%m-%d"), leave_to.strftime("%Y-%m-%d"), now_str))
                 st.success("Leave request forwarded to Warden for verification!")
                 st.rerun()
 
@@ -1820,8 +1812,8 @@ elif selected_menu == "🛡️ Visitor Log & Gate Security":
     with v1:
         st.subheader("Log New Visitor Entry")
         with st.form("new_visitor_form"):
-            stus = db.fetch_all("SELECT * FROM students")
-            s_dict = {f"{s['name']} (Room {s['room_id'] or 'N/A'})": s for s in stus}
+            stus = db.fetch_all("SELECT s.*, r.room_number FROM students s LEFT JOIN rooms r ON s.room_id = r.id")
+            s_dict = {f"{s['name']} ({s['room_number'] or 'Unallocated'})": s for s in stus}
             v_stu = st.selectbox("Resident Being Visited", list(s_dict.keys()))
             v_name = st.text_input("Visitor Full Name")
             v_rel = st.selectbox("Relationship", ["Father", "Mother", "Guardian", "Sibling", "Official / Delivery"])
@@ -2181,7 +2173,7 @@ elif selected_menu == "✈️ Apply Leave & Active Gate Pass":
                     st.warning("Please provide a reason for the leave.")
                 else:
                     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-                    r_no = f"Room {sp.get('room_details', {}).get('room_number', 'Unassigned')}" if sp.get("room_details") else "Unassigned"
+                    r_no = sp.get('room_details', {}).get('room_number', 'Unallocated') if sp.get("room_details") else "Unallocated"
                     db.execute_query("""
                     INSERT INTO leave_requests (student_id, student_name, room_number, reason, from_date, to_date, status, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?)
